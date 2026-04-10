@@ -3,6 +3,85 @@ use crate::config::validation::ConfigValidator;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Reasoning effort level for model aliases
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffortConfig {
+    Low,
+    Medium,
+    High,
+}
+
+impl std::fmt::Display for ReasoningEffortConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReasoningEffortConfig::Low => write!(f, "low"),
+            ReasoningEffortConfig::Medium => write!(f, "medium"),
+            ReasoningEffortConfig::High => write!(f, "high"),
+        }
+    }
+}
+
+impl std::str::FromStr for ReasoningEffortConfig {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "low" => Ok(ReasoningEffortConfig::Low),
+            "medium" => Ok(ReasoningEffortConfig::Medium),
+            "high" => Ok(ReasoningEffortConfig::High),
+            _ => Err(format!(
+                "invalid reasoning effort: '{}' (expected low, medium, high)",
+                s
+            )),
+        }
+    }
+}
+
+/// Model alias configuration.
+///
+/// Supports two YAML/JSON forms:
+/// ```yaml
+/// model_aliases:
+///   gpt-4: mistral-7b-instruct              # simple string
+///   reasoning:                                # extended with parameters
+///     model: qwen-3.5-27b
+///     reasoning_effort: high
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum AliasConfig {
+    /// Extended form with optional parameters
+    Extended {
+        /// Target model name to route to
+        model: String,
+        /// Optional reasoning effort to inject into requests
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<ReasoningEffortConfig>,
+    },
+    /// Simple form: just a target model name string
+    Simple(String),
+}
+
+impl AliasConfig {
+    /// Get the target model name this alias resolves to
+    pub fn target_model(&self) -> &str {
+        match self {
+            AliasConfig::Simple(model) => model,
+            AliasConfig::Extended { model, .. } => model,
+        }
+    }
+
+    /// Get the reasoning effort override, if any
+    pub fn reasoning_effort(&self) -> Option<&ReasoningEffortConfig> {
+        match self {
+            AliasConfig::Simple(_) => None,
+            AliasConfig::Extended {
+                reasoning_effort, ..
+            } => reasoning_effort.as_ref(),
+        }
+    }
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -81,6 +160,9 @@ pub struct RouterConfig {
     /// Profiling timeout in seconds (for vLLM profiling endpoints)
     #[serde(default = "default_profile_timeout_secs")]
     pub profile_timeout_secs: u64,
+    /// Model aliases: map alias names to target models with optional parameter overrides
+    #[serde(default)]
+    pub model_aliases: HashMap<String, AliasConfig>,
 }
 
 fn default_profile_timeout_secs() -> u64 {
@@ -487,6 +569,7 @@ impl Default for RouterConfig {
             history_backend: default_history_backend(),
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
+            model_aliases: HashMap::new(),
         }
     }
 }
@@ -1058,6 +1141,7 @@ mod tests {
             history_backend: default_history_backend(),
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
+            model_aliases: HashMap::new(),
         };
 
         assert!(config.mode.is_pd_mode());
@@ -1125,6 +1209,7 @@ mod tests {
             history_backend: default_history_backend(),
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
+            model_aliases: HashMap::new(),
         };
 
         assert!(!config.mode.is_pd_mode());
@@ -1188,6 +1273,7 @@ mod tests {
             history_backend: default_history_backend(),
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
+            model_aliases: HashMap::new(),
         };
 
         assert!(config.has_service_discovery());

@@ -1,9 +1,9 @@
 use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
-    CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
-    HealthCheckConfig, HistoryBackend, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
-    RoutingMode, TraceConfig,
+    AliasConfig, CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
+    HealthCheckConfig, HistoryBackend, MetricsConfig, PolicyConfig, ReasoningEffortConfig,
+    RetryConfig, RouterConfig, RoutingMode, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, ServerConfig};
@@ -363,6 +363,11 @@ struct CliArgs {
     /// Enable profiling calls to vLLM workers
     #[arg(long, default_value_t = false)]
     profile: bool,
+
+    /// Model aliases. Simple: alias=target. With reasoning effort: alias=target,reasoning_effort=low|medium|high
+    /// Can be specified multiple times.
+    #[arg(long, action = ArgAction::Append)]
+    model_alias: Vec<String>,
 }
 
 impl CliArgs {
@@ -411,6 +416,55 @@ impl CliArgs {
             },
             _ => PolicyConfig::RoundRobin, // Fallback
         }
+    }
+
+    /// Parse --model-alias arguments into a HashMap.
+    ///
+    /// Formats:
+    ///   alias=target
+    ///   alias=target,reasoning_effort=low|medium|high
+    fn parse_model_aliases(
+        alias_args: &[String],
+    ) -> ConfigResult<HashMap<String, AliasConfig>> {
+        let mut aliases = HashMap::new();
+        for arg in alias_args {
+            let (alias_name, rest) = arg.split_once('=').ok_or_else(|| {
+                ConfigError::InvalidValue {
+                    field: "model-alias".to_string(),
+                    value: arg.clone(),
+                    reason: "expected format: alias=target[,reasoning_effort=low|medium|high]"
+                        .to_string(),
+                }
+            })?;
+
+            // Parse comma-separated key=value pairs after the target model
+            let parts: Vec<&str> = rest.split(',').collect();
+            let target_model = parts[0].to_string();
+            let mut reasoning_effort = None;
+
+            for part in &parts[1..] {
+                if let Some(value) = part.strip_prefix("reasoning_effort=") {
+                    reasoning_effort = Some(value.parse::<ReasoningEffortConfig>().map_err(
+                        |e| ConfigError::InvalidValue {
+                            field: "model-alias".to_string(),
+                            value: arg.clone(),
+                            reason: e,
+                        },
+                    )?);
+                }
+            }
+
+            let config = if reasoning_effort.is_some() {
+                AliasConfig::Extended {
+                    model: target_model,
+                    reasoning_effort,
+                }
+            } else {
+                AliasConfig::Simple(target_model)
+            };
+            aliases.insert(alias_name.to_string(), config);
+        }
+        Ok(aliases)
     }
 
     /// Convert CLI arguments to RouterConfig
@@ -593,6 +647,7 @@ impl CliArgs {
         };
 
         // Build RouterConfig
+        let model_aliases = Self::parse_model_aliases(&self.model_alias)?;
         Ok(RouterConfig {
             mode,
             policy,
@@ -651,6 +706,7 @@ impl CliArgs {
             },
             enable_profiling: self.profile,
             profile_timeout_secs: 10, // Default profiling timeout
+            model_aliases,
         })
     }
 

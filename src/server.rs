@@ -1,5 +1,5 @@
 use crate::{
-    config::{ConnectionMode, HistoryBackend, RouterConfig, TraceConfig},
+    config::{AliasConfig, ConnectionMode, HistoryBackend, ReasoningEffortConfig, RouterConfig, TraceConfig},
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -9,7 +9,7 @@ use crate::{
     protocols::{
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
-            RerankRequest, V1RerankReqInput,
+            ReasoningEffort, RerankRequest, V1RerankReqInput,
         },
         worker_spec::{WorkerApiResponse, WorkerConfigRequest, WorkerErrorResponse},
     },
@@ -152,7 +152,7 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
     };
 
     // Parse body as JSON
-    let body_json: serde_json::Value = if body_bytes.is_empty() {
+    let mut body_json: serde_json::Value = if body_bytes.is_empty() {
         serde_json::Value::Null
     } else {
         match serde_json::from_slice(&body_bytes) {
@@ -163,6 +163,14 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
             }
         }
     };
+
+    // Resolve model alias in transparent proxy requests
+    let aliases = &state.context.router_config.model_aliases;
+    if let Some(model_str) = body_json.get("model").and_then(|m| m.as_str()) {
+        if let Some(alias) = aliases.get(model_str) {
+            body_json["model"] = serde_json::Value::String(alias.target_model().to_string());
+        }
+    }
 
     // Route through transparent proxy
     state
@@ -255,24 +263,31 @@ async fn generate(
 async fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<ChatCompletionRequest>,
+    Json(mut body): Json<ChatCompletionRequest>,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
 
+    resolve_chat_alias(&mut body, &state.context.router_config.model_aliases);
     state.router.route_chat(Some(&headers), &body, None).await
 }
 
 async fn v1_completions(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<CompletionRequest>,
+    Json(mut body): Json<CompletionRequest>,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
 
+    let aliases = &state.context.router_config.model_aliases;
+    if let Some(model_name) = body.model.as_deref() {
+        if let Some(alias) = aliases.get(model_name) {
+            body.model = Some(alias.target_model().to_string());
+        }
+    }
     state
         .router
         .route_completion(Some(&headers), &body, None)
@@ -282,12 +297,16 @@ async fn v1_completions(
 async fn rerank(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<RerankRequest>,
+    Json(mut body): Json<RerankRequest>,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
 
+    let aliases = &state.context.router_config.model_aliases;
+    if let Some(alias) = aliases.get(&body.model) {
+        body.model = alias.target_model().to_string();
+    }
     state.router.route_rerank(Some(&headers), &body, None).await
 }
 
@@ -309,10 +328,30 @@ async fn v1_rerank(
 async fn v1_responses(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<serde_json::Value>,
+    Json(mut body): Json<serde_json::Value>,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
+    }
+
+    // Resolve alias on raw JSON body
+    let aliases = &state.context.router_config.model_aliases;
+    if let Some(model_str) = body.get("model").and_then(|m| m.as_str()) {
+        if let Some(alias) = aliases.get(model_str) {
+            body["model"] = serde_json::Value::String(alias.target_model().to_string());
+            // Inject reasoning_effort into the reasoning.effort field if not already set
+            if let Some(effort) = alias.reasoning_effort() {
+                let has_effort = body
+                    .get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .is_some();
+                if !has_effort {
+                    let effort_str = effort.to_string();
+                    body["reasoning"] =
+                        serde_json::json!({ "effort": effort_str });
+                }
+            }
+        }
     }
 
     state
@@ -324,12 +363,18 @@ async fn v1_responses(
 async fn v1_embeddings(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<EmbeddingRequest>,
+    Json(mut body): Json<EmbeddingRequest>,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
 
+    let aliases = &state.context.router_config.model_aliases;
+    if let Some(model_name) = body.model.as_deref() {
+        if let Some(alias) = aliases.get(model_name) {
+            body.model = Some(alias.target_model().to_string());
+        }
+    }
     state
         .router
         .route_embeddings(Some(&headers), &body, None)
@@ -469,6 +514,42 @@ async fn authorize_request(
         Ok(())
     } else {
         Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
+    }
+}
+
+/// Convert a config-level ReasoningEffortConfig to the protocol-level ReasoningEffort.
+fn to_protocol_reasoning_effort(config: &ReasoningEffortConfig) -> ReasoningEffort {
+    match config {
+        ReasoningEffortConfig::Low => ReasoningEffort::Low,
+        ReasoningEffortConfig::Medium => ReasoningEffort::Medium,
+        ReasoningEffortConfig::High => ReasoningEffort::High,
+    }
+}
+
+/// Resolve a model alias for a ChatCompletionRequest.
+/// Rewrites the model field and injects reasoning_effort if configured and not already set.
+fn resolve_chat_alias(
+    body: &mut ChatCompletionRequest,
+    aliases: &HashMap<String, AliasConfig>,
+) {
+    let model_name = match body.model.as_deref() {
+        Some(m) => m,
+        None => return,
+    };
+    let alias = match aliases.get(model_name) {
+        Some(a) => a,
+        None => return,
+    };
+    info!(
+        alias = model_name,
+        target = alias.target_model(),
+        "Resolved model alias"
+    );
+    body.model = Some(alias.target_model().to_string());
+    if let Some(effort) = alias.reasoning_effort() {
+        if body.reasoning_effort.is_none() {
+            body.reasoning_effort = Some(to_protocol_reasoning_effort(effort));
+        }
     }
 }
 
